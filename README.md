@@ -10,11 +10,26 @@ follows that repo's conventions: uv, Python 3.12, pydantic v2, FastAPI, ruff at 
 code and its SFT simulator/data factory are untouched. The factory is not in `devexana-os`, and this lab does not
 replace it.
 
+## Local fine-tuning and benchmarking
+
+[Dataset guide and audit](docs/DATASET.md) covers the separate snapshot task. The local release
+`var/datasets/snapshots-v1/` has 8,192 training examples, 1,024 validation examples and 2,048 blind benchmark
+prompts. Train only on `train.jsonl`. Rows are serialized simulator observations and state-derived labels.
+No model produces the data. Git tracks compressed copies of the training and validation splits in
+`datasets/snapshots-v1/`. The blind benchmark and private replay records stay local.
+
+```sh
+uv run --frozen python -m netlab verify-dataset snapshots-v1
+uv run --frozen python -m netlab score-dataset snapshots-v1 predictions.jsonl
+# On a new checkout, create a different release under a new name
+uv run --frozen python -m netlab dataset new-release
+```
+
 ## Status at a glance
 
 | Area | Status |
 |---|---|
-| Shuffle: OS-entropy seeds, weights, difficulty and evidence completeness as independent knobs, balanced coverage mode | **Implemented, tested** |
+| Shuffle: recorded OS random draws, weights, difficulty and evidence completeness as independent knobs, balanced coverage mode | **Implemented, tested** |
 | Exact replay of spec and initial artifacts (sha256-verified); generator and component versions recorded | **Implemented, tested** |
 | Branch-office family: 2 sites, routing, stateful edge firewalls, DNS, DHCP, 13–24 devices, real SSH, HTTP API, logs, artifacts | **Implemented, tested** |
 | 6 fault types plus a healthy case; single faults and interacting pairs; distractors | **Implemented, tested** |
@@ -27,7 +42,7 @@ replace it.
 | Reference client: rule-based, no model, same interfaces as Devexana | **Implemented, tested** |
 | Devexana OS client (inventory import, PRTG sync, knowledge docs, Deo triage, result translation) | **Implemented. Ingestion and per-run disposable appliances verified live; Deo reasoning NOT verified (no model was available)**. See [docs/DEVEXANA_INTEGRATION.md](docs/DEVEXANA_INTEGRATION.md) |
 | Devexana SSH, command execution and remediation | **Not possible today**: Devexana has no SSH or command interface, and no write adapter for lab devices |
-| Evaluator 1.1: no model; resource/field-specific support; unmatched claims penalised; parse vs identity vs health evidence; validated application health; net resource-level unnecessary-change scoring; inconclusive runs unscored | **Implemented, tested** |
+| Evaluator 1.5: no model; resource/field-specific support; unmatched claims penalised; parse vs identity vs health evidence; validated application health; net resource-level unnecessary-change scoring; inconclusive runs unscored | **Implemented, tested** |
 | Operator UI: shuffle/config/estimate, start/stop/reset, run, live timeline, results, ground-truth reveal, export, batch, compare | **Implemented. API covered by tests; page not checked in a real browser** |
 | Families small_office, campus, hybrid_cloud | **Future work.** Listed in the UI as "planned"; generation refuses them |
 | Linux network-namespace / container backend | **Future work**: not feasible on this macOS host (no Docker, no netns) |
@@ -37,9 +52,9 @@ replace it.
 Requires [uv](https://docs.astral.sh/uv/). uv provides Python 3.12. No root, no Docker.
 
 ```bash
-cd ~/devexana-netlab
+# From the repository root
 uv sync
-uv run pytest            # 77 tests, about 75 s (needs localhost binds)
+uv run python -m pytest  # needs localhost binds
 uv run ruff check netlab tests
 ```
 
@@ -49,7 +64,8 @@ uv run ruff check netlab tests
 uv run netlab serve                     # operator UI: open the printed http://127.0.0.1:8780/?token=... URL
 uv run netlab shuffle --difficulty 0.7 --completeness 0.4    # new scenario from OS entropy
 uv run netlab scenarios
-uv run netlab replay  <env_id>          # regenerate from the saved seed; verifies spec + artifacts are identical
+uv run netlab audit                     # check replay, coverage and run bindings while the lab is idle
+uv run netlab replay  <env_id>          # regenerate from sealed inputs, verifies spec + artifacts are identical
 uv run netlab run     <env_id> --mode read_only|remediation --client reference|devexana --label <version>
 uv run netlab reveal  <run_id>          # ground truth, only after the run has finished
 uv run netlab export  <run_id> -o run.zip   # no credentials
@@ -59,6 +75,10 @@ uv run netlab start   <env_id>          # foreground lab for manual poking; prin
 uv run netlab teardown                  # kills client processes left behind by a crashed orchestrator
 uv run netlab schemas -o schemas        # versioned JSON schemas
 ```
+
+If macOS hides the editable install file in a synced folder, use `uv run python -m netlab` in place of
+`uv run netlab` from the repository root. Run exports contain decrypted ground truth. Keep them away from
+the training and inference processes.
 
 Run state lives under `$NETLAB_VAR` (default `./var`). The layout is in `netlab/orchestrate.py`.
 

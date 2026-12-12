@@ -230,7 +230,7 @@ def test_read_only_changes_are_penalised_and_discovery_measured():
     assert r2["measurements"]["discovery"]["device_precision"] == 0.0
 
 
-def test_failed_agent_scores_zero_except_regression():
+def test_failed_agent_scores_zero():
     s = only("service_stopped")
     r = evaluate(
         s,
@@ -244,7 +244,7 @@ def test_failed_agent_scores_zero_except_regression():
         budget_s=10,
         status="agent_timeout",
     )
-    assert r["overall"] is not None and r["scores"]["diagnosis"] == 0.0
+    assert r["overall"] == 0.0 and set(r["scores"].values()) == {0.0}
 
 
 def test_fresh_api_telemetry_counts_as_live_observation():

@@ -52,7 +52,7 @@ th{color:var(--muted);font-weight:600}.scroll{max-height:340px;overflow:auto}
       <label>Branch workstations max <input type="number" id="brws" min="1" max="12"></label>
     </details>
     <div class="row" style="margin-top:10px"><button class="primary" id="shuffle">Shuffle</button><span id="shufmsg" class="muted"></span></div>
-    <p class="muted" style="font-size:12px">Seeds come from OS entropy; generation is pseudorandom (seeded PRNG) and exactly replayable.</p>
+    <p class="muted" style="font-size:12px">Fresh scenarios use recorded OS random draws for exact replay.</p>
   </section>
   <section>
     <h2>Saved scenarios</h2>
@@ -151,7 +151,7 @@ async function refreshScenarios() {
 function select(s) {
   sel = s; refreshScenarios();
   const re = s.resource_estimate;
-  $('sinfo').innerHTML = `<div class="kv"><b>env</b><span class="mono">${s.env_id}</span><b>seed</b><span class="mono">${s.seed}</span><b>family</b><span>${s.family} (${s.sites.join(' HQ / ')} branch)</span>
+  $('sinfo').innerHTML = `<div class="kv"><b>env</b><span class="mono">${s.env_id}</span><b>family</b><span>${s.family} (${s.sites.join(' HQ / ')} branch)</span>
     <b>devices</b><span>${s.devices} — ${Object.entries(s.kinds).map(([k, v]) => `${v} ${k}`).join(', ')}</span><b>generator</b><span class="mono">${s.generator_version}</span><b>spec sha256</b><span class="mono">${s.spec_sha256.slice(0, 16)}…</span>
     <b>resources</b><span>${re.real_tcp_listeners} real listeners on ${re.host_network_exposure}, ~${re.estimated_memory_mb} MB, ${re.privileged_operations} privileged ops</span></div>
     <p class="muted" style="font-size:12px">Faults and evidence degradations stay hidden until a run finishes.</p>`;

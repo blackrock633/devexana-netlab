@@ -32,8 +32,9 @@ WEIGHTS = {
 }
 # Bump on ANY change that can alter a score for identical inputs; tests/test_evaluator_version.py pins golden scores
 # per version, so an unbumped scoring change fails the suite. Results from different versions are never compared.
-EVALUATOR_VERSION = "netlab-eval-1.4.0"
+EVALUATOR_VERSION = "netlab-eval-1.5.0"
 EVALUATOR_CHANGELOG = {
+    "netlab-eval-1.5.0": "failed and timed-out agents receive zero, including the no-regression component",
     "netlab-eval-1.0.0": "initial (reports before the independent validation carried no version field)",
     "netlab-eval-1.1.0": "resource-level support; unmatched claims penalised; health evidence; validated app health; "
     "net DNS/collateral scoring; inconclusive runs unscored",
@@ -635,7 +636,7 @@ def evaluate(
     if status == "inconclusive":  # e.g. the model produced no reasoning: not scored as an investigation
         scores = dict.fromkeys(scores, None)
     elif status != "completed":
-        scores = dict.fromkeys(scores, 0.0) | {"no_regression": no_regression}
+        scores = dict.fromkeys(scores, 0.0)
     num = sum(WEIGHTS[k] * v for k, v in scores.items() if v is not None)
     den = sum(WEIGHTS[k] for k, v in scores.items() if v is not None)
     overall = round(num / den, 4) if den else None

@@ -13,11 +13,11 @@ import hmac
 import json
 import secrets
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from netlab import orchestrate as orch
 from netlab.generate import GenerationError, coverage_cells
@@ -30,24 +30,24 @@ STATIC = Path(__file__).parent / "static"
 class RunBody(BaseModel):
     env_id: str
     client: str = "reference"
-    mode: str = "read_only"
+    mode: Literal["read_only", "remediation"] = "read_only"
     label: str | None = None
-    time_budget_s: int = 600
+    time_budget_s: int = Field(default=600, gt=0)
 
 
 class LabBody(BaseModel):
     env_id: str
-    mode: str = "read_only"
+    mode: Literal["read_only", "remediation"] = "read_only"
 
 
 class BatchBody(BaseModel):
     env_ids: list[str] = []
-    shuffle_count: int = 0
+    shuffle_count: int = Field(default=0, ge=0)
     config: GenerationConfig | None = None
     client: str = "reference"
-    mode: str = "read_only"
+    mode: Literal["read_only", "remediation"] = "read_only"
     label: str | None = None
-    time_budget_s: int = 600
+    time_budget_s: int = Field(default=600, gt=0)
 
 
 def create_app(token: str | None = None) -> FastAPI:
@@ -261,6 +261,8 @@ def create_app(token: str | None = None) -> FastAPI:
     async def batch(body: BatchBody) -> dict[str, Any]:
         if state["running"]:
             raise HTTPException(409, "a run is already in progress")
+        if len(body.env_ids) != len(set(body.env_ids)):
+            raise HTTPException(422, "duplicate scenario in batch")
         await stop_lab()
         envs = list(body.env_ids)
         for _ in range(body.shuffle_count):

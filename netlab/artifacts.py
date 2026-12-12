@@ -42,12 +42,15 @@ TICKET_TEXT = {
 def config_backups(spec: ScenarioSpec) -> tuple[dict[str, str], dict[str, list[str]]]:
     out: dict[str, str] = {}
     reveals: dict[str, list[str]] = {}
+    worlds: dict[float, World] = {}
     stale = {t: g.params["age_days"] for g in degr(spec, "stale_config_backup") for t in g.targets}
     for n, d in sorted(spec.topology.devices.items()):
         if d.os != "ios":
             continue
         t = -float(stale[n]) * 86400 if n in stale else -float(spec.timeline.backup_offset_s)
-        w = world_at(spec, t)
+        if t not in worlds:
+            worlds[t] = world_at(spec, t)
+        w = worlds[t]
         path = f"configs/{n}.cfg"
         header = f"! Configuration backup of {d.hostname or n} taken {fmt_ts(lab_time(spec, t))} by nightly job\n"
         out[path] = header + ios_config(w, w.device(n), log_host=_log_host(spec, w, n))
@@ -67,7 +70,6 @@ def inventory_csv(spec: ScenarioSpec) -> str:
     inc = degr(spec, "incomplete_inventory")
     omit = {t for g in inc for t in g.targets}
     renamed = {t for g in inc for t in g.params.get("renamed", [])}
-    w = World(spec.topology)
     buf = io.StringIO()
     cols = [
         "AssetName",
@@ -97,7 +99,7 @@ def inventory_csv(spec: ScenarioSpec) -> str:
             [
                 d.aliases[-1] if n in renamed else n,
                 ASSET_TYPES[d.kind],
-                w.primary_ip(n) or "",
+                World.device_ip(d) or "",
                 d.mac,
                 vendor,
                 model,
@@ -142,7 +144,7 @@ def diagram(spec: ScenarioSpec) -> str:
         if d.kind == "workstation":
             ws_count[d.site] = ws_count.get(d.site, 0) + 1
             continue
-        ip = World(topo).primary_ip(n) or ""
+        ip = World.device_ip(d) or ""
         lines.append(f'  {n.replace("-", "_")}["{n}<br/>{ip}"]')
     for site, c in sorted(ws_count.items()):
         lines.append(f'  {site}_ws["{site.upper()} workstations x{c}"]')

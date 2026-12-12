@@ -21,7 +21,7 @@
 
 | Concern | Module | Notes |
 |---|---|---|
-| Environment generation | `generate.py` | Seeded `random.Random`, separate sub-streams per stage (topology+faults, evidence, distractors, timeline), explicit constraint checks (`validate_spec`). |
+| Environment generation | `generate.py` | Recorded OS draws, separate streams per stage (topology+faults, evidence, distractors, timeline), explicit constraint checks (`validate_spec`). |
 | Ground truth | `world.py` | The only mutable network state. Every interface reads and writes it. |
 | Evidence production | `history.py`, `artifacts.py`, collector in `runtime/lab.py`, renderers in `render.py` | History and live telemetry share the same causal delivery rules. |
 | Runtime orchestration | `runtime/lab.py`, `orchestrate.py` | Start, stop, reset, budgets, process isolation, persistence. |
@@ -34,7 +34,7 @@
 
 - `GenerationConfig` 1.0: weights, difficulty, evidence completeness, balanced mode, size limits.
 - `ScenarioSpec` 1.0 (hidden): seed, seed source, generator and component versions, config, generation inputs
-  (the balanced-mode cell), topology, faults, evidence policy, timeline, distractors, task text, `spec_sha256`.
+  (OS draw transcripts and any balanced-mode selection), topology, faults, evidence policy, timeline, distractors, task text, `spec_sha256`.
 - `EvidencePolicy` 1.0: collector assignment, poll interval, collection delay, staleness, degradations.
 - `Handoff` 1.0: the only thing an agent receives.
 - `RunEvent` 1.0: the server-side record, with evaluator-only `reveals`, `symptoms` and `change`.
@@ -43,10 +43,17 @@
 
 ## Randomness and replay
 
-- Seeds: `secrets.randbits(64)` (OS entropy), saved in the spec. Generation itself is pseudorandom (Mersenne
-  Twister) and makes no claim to physical randomness.
-- Replay: `generate(config, seed, generation_inputs)` reproduces the spec byte for byte (`spec_sha256`), and
-  `render_artifacts` reproduces every initial artifact (sha256 manifest). `netlab replay` checks both.
+- Fresh v2 scenarios draw a 128-bit ID seed and independent OS bytes for topology and faults, evidence,
+  distractors and timeline. `entropy.py` records bytes returned by `secrets.token_bytes`. Sampling uses
+  rejection for integer ranges. The seed alone cannot reconstruct the scenario. The initial log, inventory
+  and ticket renderers use reproducible seeded PRNGs. Those artifacts are absent from the snapshot corpus.
+- Explicit test seeds without transcripts and v1 replays use seeded PRNGs. The original three v1 specs
+  retain their IDs and digest rules. A historical provenance tag alone cannot establish the entropy source.
+- `netlab replay` uses the saved generator version, config, seed and generation inputs. It compares canonical
+  spec digests (excluding the digest itself, component metadata and seed-source label) and SHA-256 manifests
+  of the artifacts rendered from both specs. It does not compare against a historical capture of the files.
+- Balanced shuffles deliberately target least-covered cells. A clean cell suppresses all degradations.
+  This is a coverage strategy. The [snapshot dataset](DATASET.md) uses independent weighted sampling.
 - What does not replay: wall-clock timestamps of live events, collector poll alignment with agent actions, SSH and
   agent timing, the order of concurrent agent actions, per-run credentials and host keys, and the random
   duplication of live syslog lines. These are recorded in `events.jsonl`, so a given run can be inspected exactly,

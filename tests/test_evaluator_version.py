@@ -178,6 +178,10 @@ GOLDEN: dict[str, dict[str, dict[str, float | None]]] = {
 }
 
 
+# Completed cases are unchanged. Failures are pinned separately in test_evaluate.py.
+GOLDEN["netlab-eval-1.5.0"] = GOLDEN["netlab-eval-1.4.0"].copy()
+
+
 def _lab(spec):
     lab = Lab(spec, None, LabOptions(mode="remediation", run_collector_loop=False))
     lab.initial_flows = {

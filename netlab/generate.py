@@ -1,9 +1,7 @@
-"""Scenario generation: conventional pseudorandom sampling with explicit rules. No model is involved.
+"""Scenario generation: random sampling with explicit rules. No model is involved.
 
-* Fresh seeds come from the operating system's entropy pool (``secrets.randbits``) and are saved in the spec.
-  The generator itself is a seeded PRNG (``random.Random``, Mersenne Twister): it is pseudorandom, not physical
-  true randomness. Given (seed, config, generation_inputs, GENERATOR_VERSION) the spec is reproduced exactly.
-* Every random decision draws from one ``random.Random(seed)`` in a fixed order, so replay is exact.
+* Fresh scenarios draw from the operating system throughout sampling. Keep the byte transcript private.
+* Explicit seeds without a transcript use deterministic PRNGs for tests and legacy replay.
 * Constraints (resource budget, address plan, fault compatibility, remediability) are checked explicitly and
   violations raise ``GenerationError`` rather than silently producing an incoherent environment.
 """
@@ -20,6 +18,7 @@ import random
 import secrets
 from typing import Any
 
+from netlab.entropy import EntropyTape
 from netlab.schemas import (
     DEGRADATION_TYPES,
     FAMILIES,
@@ -42,7 +41,7 @@ from netlab.schemas import (
     Timeline,
     Topology,
 )
-from netlab.versions import GENERATOR_VERSION, component_versions
+from netlab.versions import GENERATOR_VERSION, LEGACY_GENERATOR, component_versions
 from netlab.world import World
 
 SITE_CODES = ["bos", "chi", "den", "sea", "atl", "phx", "pit", "aus", "slc", "msp", "rdu", "cle"]
@@ -71,8 +70,8 @@ class GenerationError(ValueError):
 
 
 def fresh_seed() -> int:
-    """64-bit seed drawn from the OS entropy pool."""
-    return secrets.randbits(64)
+    """128-bit seed drawn from the OS entropy pool."""
+    return secrets.randbits(128)
 
 
 def _substream(seed: int, name: str) -> int:
@@ -116,7 +115,7 @@ class _Names:
         return f"{site}-{role}-{n:02d}" if self.style == "dash" else f"{site}{role}{n}"
 
 
-def _build_branch_office(rng: random.Random, cfg: GenerationConfig) -> tuple[Topology, dict[str, Any]]:
+def _build_branch_office(rng: random.Random, cfg: GenerationConfig, *, legacy: bool) -> tuple[Topology, dict[str, Any]]:
     domain = rng.choice(DOMAINS)
     hq, br = rng.sample(SITE_CODES, 2)
     nm = _Names(rng)
@@ -134,14 +133,21 @@ def _build_branch_office(rng: random.Random, cfg: GenerationConfig) -> tuple[Top
         "wan": f"172.16.{w}.0/30",
     }
 
+    networks = {key: ipaddress.ip_network(value) for key, value in sub.items()}
+
     def ip(subnet: str, host: int, prefix: bool = True) -> str:
-        n = ipaddress.ip_network(sub[subnet])
+        n = networks[subnet]
         s = str(n.network_address + host)
         return f"{s}/{n.prefixlen}" if prefix else s
 
     n_hq_ws = rng.randint(*cfg.hq_workstations)
     n_br_ws = rng.randint(*cfg.branch_workstations)
     with_files = rng.random() < 0.7
+    if not legacy:
+        # Leave one workstation per site and room for the servers, ops host and probe.
+        with_files = with_files and cfg.max_devices >= 12
+        n_hq_ws = min(n_hq_ws, 15 if with_files else 16)
+        n_br_ws = min(n_br_ws, 21)
     fixed = 2 + 2 + 3 + (1 if with_files else 0) + 1 + 1  # edges, switches, dns/app/nms, file, ops, probe
     while fixed + n_hq_ws + n_br_ws > cfg.max_devices and (n_hq_ws > 1 or n_br_ws > 1):
         if n_br_ws >= n_hq_ws and n_br_ws > 1:
@@ -377,17 +383,7 @@ def _build_branch_office(rng: random.Random, cfg: GenerationConfig) -> tuple[Top
     for d in devices.values():
         if d.kind == "workstation":
             continue
-        p = World(
-            Topology(
-                domain=domain,
-                sites=[],
-                devices={d.name: d},
-                dns_zone={},
-                dhcp_leases={},
-                intended_flows=[],
-                forbidden_flows=[],
-            )
-        ).primary_ip(d.name)
+        p = World.device_ip(d)
         if p:
             zone[f"{d.name}.{domain}"] = p
     zone[f"intranet.{domain}"] = ip("hq_servers", 11, False)
@@ -752,15 +748,18 @@ def coverage_cells(cfg: GenerationConfig) -> list[tuple[str, str]]:
     healthy = ["healthy"] if cfg.fault_count_weights.get(0, 0) > 0 else []
     any_faults = any(w > 0 for k, w in cfg.fault_count_weights.items() if k > 0)
     faults = healthy + ([f for f in FAULT_TYPES if cfg.fault_type_weights.get(f, 0) > 0] if any_faults else [])
-    degs = ["none"] + [d for d in DEGRADATION_TYPES if cfg.degradation_weights.get(d, 0) > 0]
+    degs = ["none"]
+    if cfg.evidence_completeness < 1:
+        degs.extend(d for d in DEGRADATION_TYPES if cfg.degradation_weights.get(d, 0) > 0)
     return [(f, d) for f in faults for d in degs]
 
 
-def choose_balanced_cell(cfg: GenerationConfig, ledger: dict[str, int], seed: int) -> dict[str, Any]:
+def choose_balanced_cell(cfg: GenerationConfig, ledger: dict[str, int], seed: int | None = None) -> dict[str, Any]:
+    validate_config(cfg)
     cells = coverage_cells(cfg)
     lo = min(ledger.get(f"{f}|{d}", 0) for f, d in cells)
     least = [c for c in cells if ledger.get(f"{c[0]}|{c[1]}", 0) == lo]
-    f, d = random.Random(seed ^ 0x5EED).choice(least)
+    f, d = secrets.choice(least) if seed is None else random.Random(seed ^ 0x5EED).choice(least)
     return {"forced_fault": f, "forced_degradation": None if d == "none" else d, "balanced_cell": f"{f}|{d}"}
 
 
@@ -777,10 +776,21 @@ def validate_config(cfg: GenerationConfig, inputs: dict[str, Any] | None = None)
             if not math.isfinite(v) or v < 0:
                 raise GenerationError(f"{name}[{k!r}] must be a finite, non-negative number (got {v!r})")
 
+        if not math.isfinite(sum(w.values()) * 1.5):
+            raise GenerationError(f"{name}: total sampling weight too large")
+
+    for lo, hi in (cfg.hq_workstations, cfg.branch_workstations):
+        if not 1 <= lo <= hi <= 64:
+            raise GenerationError("workstation ranges must satisfy 1 <= minimum <= maximum <= 64")
+    if not 0 <= cfg.difficulty <= 1 or not 0 <= cfg.evidence_completeness <= 1:
+        raise GenerationError("difficulty and evidence completeness must be in [0, 1]")
     check_weights("family_weights", cfg.family_weights, set(FAMILIES))
     check_weights("fault_count_weights", cfg.fault_count_weights, {0, 1, 2})
     check_weights("fault_type_weights", cfg.fault_type_weights, set(FAULT_TYPES))
     check_weights("degradation_weights", cfg.degradation_weights, set(DEGRADATION_TYPES))
+    unsupported = [k for k, v in cfg.family_weights.items() if v > 0 and k not in IMPLEMENTED_FAMILIES]
+    if unsupported:
+        raise GenerationError(f"environment family {unsupported} not implemented yet")
     if sum(cfg.family_weights.values()) <= 0:
         raise GenerationError("family_weights: at least one family needs a positive weight")
     forced = inputs.get("forced_fault")
@@ -789,10 +799,10 @@ def validate_config(cfg: GenerationConfig, inputs: dict[str, Any] | None = None)
     fd = inputs.get("forced_degradation")
     if fd is not None and fd not in DEGRADATION_TYPES:
         raise GenerationError(f"forced_degradation {fd!r} is not a known degradation type")
+    if sum(cfg.fault_count_weights.values()) <= 0:
+        raise GenerationError("fault_count_weights: at least one fault count needs a positive weight")
     if forced == "healthy":
         return
-    if sum(cfg.fault_count_weights.values()) <= 0 and not forced:
-        raise GenerationError("fault_count_weights: at least one fault count needs a positive weight")
     available = {t for t, w in cfg.fault_type_weights.items() if w > 0} | ({forced} if forced else set())
     wanted = [k for k, w in cfg.fault_count_weights.items() if w > 0 and k > 0]
     if wanted and not available:
@@ -806,21 +816,43 @@ def validate_config(cfg: GenerationConfig, inputs: dict[str, Any] | None = None)
 
 
 def generate(
-    config: GenerationConfig | None = None, seed: int | None = None, generation_inputs: dict[str, Any] | None = None
+    config: GenerationConfig | None = None,
+    seed: int | None = None,
+    generation_inputs: dict[str, Any] | None = None,
+    *,
+    version: str = GENERATOR_VERSION,
 ) -> ScenarioSpec:
     cfg = config or GenerationConfig()
     validate_config(cfg, generation_inputs)
-    seed_source = "replay" if seed is not None else "os-entropy (secrets.randbits(64))"
-    seed = fresh_seed() if seed is None else int(seed)
     inputs = dict(generation_inputs or {})
-    rng = random.Random(seed)
+    legacy = version == LEGACY_GENERATOR
+    fresh = seed is None
+    if version not in (LEGACY_GENERATOR, GENERATOR_VERSION) or (legacy and fresh):
+        raise GenerationError(f"unsupported generation mode for {version}")
+    if fresh and "entropy" in inputs:
+        raise GenerationError("fresh generation cannot accept an entropy transcript")
+    if seed is not None and (type(seed) is not int or seed < 0):
+        raise GenerationError("seed must be a non-negative integer")
+    seed_source = "os-entropy (recorded OS draws)" if fresh else "replay"
+    seed = fresh_seed() if seed is None else seed
+    tapes: dict[str, EntropyTape] = {}
+    if fresh or "entropy" in inputs:
+        stages = ("scenario", "evidence", "distractors", "timeline")
+        if not fresh and (
+            legacy
+            or not isinstance(inputs["entropy"], dict)
+            or set(inputs["entropy"]) != set(stages)
+            or not all(isinstance(v, str) for v in inputs["entropy"].values())
+        ):
+            raise GenerationError("invalid entropy transcript")
+        tapes = {k: EntropyTape(None if fresh else inputs["entropy"][k]) for k in stages}
+        rng, erng, drng, trng = tapes.values()
+    else:
+        rng = random.Random(seed)
+        erng, drng, trng = (random.Random(_substream(seed, k)) for k in ("evidence", "distractors", "timeline"))
 
     family = _weighted(rng, cfg.family_weights)
-    if family not in IMPLEMENTED_FAMILIES:
-        raise GenerationError(
-            f"environment family '{family}' is not implemented yet (implemented: {', '.join(IMPLEMENTED_FAMILIES)})"
-        )
-    topo, ctx = _build_branch_office(rng, cfg)
+    topo, ctx = _build_branch_office(rng, cfg, legacy=legacy)
 
     d = cfg.difficulty
     count_w = {k: v * (1 - 0.5 * d if k == 0 else 1 if k == 1 else 0.5 + d) for k, v in cfg.fault_count_weights.items()}
@@ -832,43 +864,54 @@ def generate(
         n_faults = max(1, n_faults)
     ftypes = {t: w for t, w in cfg.fault_type_weights.items() if w > 0}
     faults: list[Fault] = []
+    # Retries often revisit exactly the same mutation. IDs and onset times do not affect steady-state paths.
+    symptoms: dict[str, set[str]] = {}
+
+    def broken(group: list[Fault]) -> set[str]:
+        key = _canonical([m.model_dump() for f in group for m in f.mutations])
+        if key not in symptoms:
+            symptoms[key] = _broken_flows(topo, group)
+        return symptoms[key]
+
     want_interacting = rng.random() < d
-    for _attempt in range(12):
-        types: list[str] = [forced] if forced and forced != "healthy" else []
+    # Resampling types on every interaction retry biased their marginal frequencies.
+    types: list[str] = []
+    for attempt in range(12):
+        if not attempt or legacy:
+            types = [forced] if forced and forced != "healthy" else []
         while len(types) < n_faults:
             t = (
                 _weighted(rng, {k: v for k, v in ftypes.items() if k not in types})
-                if len(ftypes) > len(types)
+                if ftypes.keys() - set(types)
                 else None
             )
             if t is None:
                 break
             types.append(t)
         cand = [f for t in types if (f := _make_fault(t, rng, topo, ctx)) is not None]
-        if not _compatible(cand):
+        if len(cand) != n_faults or not _compatible(cand):
             continue
         faults = cand
         if n_faults < 2 or len(cand) < 2:
             break
-        sym = [_broken_flows(topo, [f]) for f in cand]
-        inter = bool(sym[0] & sym[1]) or _broken_flows(topo, cand) != (sym[0] | sym[1])
+        sym = [broken([f]) for f in cand]
+        inter = bool(sym[0] & sym[1]) or broken(cand) != (sym[0] | sym[1])
         if inter == want_interacting:
             break
-    if n_faults and not faults:
+    if len(faults) != n_faults:
         raise GenerationError(f"could not sample {n_faults} compatible fault(s) for this topology")
     for f in faults:
-        f.symptom_flows = sorted(_broken_flows(topo, [f]))
+        f.symptom_flows = sorted(broken([f]))
         if not f.symptom_flows:
             raise GenerationError(f"fault {f.type} has no observable symptom; generation rule defect")
     interacting = False
     if len(faults) == 2:
         s0, s1 = set(faults[0].symptom_flows), set(faults[1].symptom_flows)
-        interacting = bool(s0 & s1) or _broken_flows(topo, faults) != (s0 | s1)
+        interacting = bool(s0 & s1) or broken(faults) != (s0 | s1)
 
-    # Independent sub-streams per stage: evidence settings never shift distractors/timeline and vice versa.
-    erng, drng, trng = (random.Random(_substream(seed, k)) for k in ("evidence", "distractors", "timeline"))
     history_s = 6 * 3600
-    degs = _make_degradations(erng, cfg, topo, ctx, inputs.get("forced_degradation"), history_s)
+    clean = not legacy and inputs.get("balanced_cell", "").endswith("|none")
+    degs = [] if clean else _make_degradations(erng, cfg, topo, ctx, inputs.get("forced_degradation"), history_s)
     poll, delay = 5.0, 2.0
     for g in degs:
         if g.type == "duplicate_delayed_telemetry":
@@ -898,7 +941,10 @@ def generate(
             )
         elif kind == "unused_port_flap":
             sw = drng.choice([ctx["hq_sw"], ctx["br_sw"]])
-            p = f"Gi1/0/{drng.randint(18, 24)}"
+            free = [i.name for i in topo.devices[sw].interfaces.values() if i.role == "access" and not i.peer]
+            if not legacy and not free:
+                continue
+            p = f"Gi1/0/{drng.randint(18, 24)}" if legacy else drng.choice(free)
             distractors.append(
                 Distractor(kind=kind, target=f"{sw}:{p}", description=f"Unused port {p} on {sw} flapped.")
             )
@@ -920,12 +966,15 @@ def generate(
     )
     task = trng.choice(TASK_TEMPLATES).format(hq=ctx["hq"].upper(), br=ctx["br"].upper())
 
+    if tapes:
+        inputs["entropy"] = {k: tape.finish() for k, tape in tapes.items()}
+    id_length = 10 if legacy else 32
     spec = ScenarioSpec(
-        env_id=f"env-{hashlib.sha256(str(seed).encode()).hexdigest()[:10]}",
+        env_id=f"env-{hashlib.sha256(str(seed).encode()).hexdigest()[:id_length]}",
         seed=seed,
         seed_source=seed_source,
-        generator_version=GENERATOR_VERSION,
-        component_versions=component_versions(),
+        generator_version=version,
+        component_versions=component_versions() | {"generator": version},
         config=cfg,
         generation_inputs=inputs,
         family=family,
@@ -956,7 +1005,8 @@ def validate_spec(spec: ScenarioSpec) -> None:
                 if a in seen:
                     raise GenerationError(f"duplicate address {a} on {seen[a]} and {dev.name}")
                 seen[a] = dev.name
-                if not any(ipaddress.ip_address(a) in n for n in nets):
+                address = ipaddress.ip_address(a)
+                if not any(address in n for n in nets):
                     raise GenerationError(f"{dev.name} {a} is outside the address plan")
             if i.peer:
                 pd, _, pi = i.peer.partition(":")
@@ -973,6 +1023,11 @@ def validate_spec(spec: ScenarioSpec) -> None:
     for fl in t.forbidden_flows:
         if w.flow_check(fl.src, fl.dst, fl.proto, fl.port, fl.by_name).ok:
             raise GenerationError(f"healthy topology permits forbidden flow {fl.id}")
+    ids = [f.id for f in spec.faults] + [g.id for g in spec.evidence.degradations]
+    if len(set(ids)) != len(ids):
+        raise GenerationError("duplicate evidence or fault identifier")
+    if len({d.mac for d in t.devices.values()}) != len(t.devices):
+        raise GenerationError("duplicate MAC address")
     if not _compatible(spec.faults):
         raise GenerationError("incompatible faults")
 

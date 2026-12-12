@@ -9,8 +9,10 @@ against arbitrary same-user processes needs a separate OS user or host (see docs
 
 from __future__ import annotations
 
+import contextlib
 import os
 import secrets
+import tempfile
 from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -22,28 +24,37 @@ def key_path(var: Path) -> Path:
     return var / "keys" / "evaluator.key"
 
 
-def _key(var: Path) -> bytes:
-    p = key_path(var)
-    if not p.exists():
-        p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+def atomic_write(path: Path, data: bytes, *, replace: bool = True) -> None:
+    """Publish only complete private files, even with concurrent writers."""
+    fd, name = tempfile.mkstemp(dir=path.parent)
+    try:
         with os.fdopen(fd, "wb") as f:
-            f.write(secrets.token_bytes(32))
+            f.write(data)
+        if replace:
+            os.replace(name, path)
+        else:
+            os.link(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def _key(var: Path, *, create: bool = False) -> bytes:
+    p = key_path(var)
+    if create and not p.exists():
+        p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with contextlib.suppress(FileExistsError):
+            atomic_write(p, secrets.token_bytes(32), replace=False)
     k = p.read_bytes()
     if len(k) != 32:
         raise ValueError(f"evaluator key {p} is corrupt")
     return k
 
 
-def seal(var: Path, path: Path, text: str) -> Path:
+def seal(var: Path, path: Path, text: str, *, replace: bool = True) -> Path:
     """Encrypt ``text`` to ``path`` (authenticated; the file name is bound as associated data)."""
     nonce = secrets.token_bytes(12)
-    ct = AESGCM(_key(var)).encrypt(nonce, text.encode(), path.name.encode())
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(MAGIC + nonce + ct)
-    os.replace(tmp, path)
+    ct = AESGCM(_key(var, create=True)).encrypt(nonce, text.encode(), path.name.encode())
+    atomic_write(path, MAGIC + nonce + ct, replace=replace)
     return path
 
 

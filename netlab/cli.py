@@ -32,6 +32,24 @@ def _print(obj: object) -> None:
     print(json.dumps(obj, indent=1, default=str))
 
 
+def cmd_audit(_a: argparse.Namespace) -> None:
+    result = orch.audit_store()
+    _print(result)
+    if not result["integrity_ok"]:
+        sys.exit(1)
+
+
+def cmd_dataset(a: argparse.Namespace) -> None:
+    from netlab import dataset
+
+    if a.cmd == "dataset":
+        _print(dataset.build(a.name, a.train, a.validation, a.benchmark))
+    elif a.cmd == "verify-dataset":
+        _print(dataset.verify(a.name))
+    else:
+        _print(dataset.score(a.name, a.predictions, a.split))
+
+
 def cmd_shuffle(a: argparse.Namespace) -> None:
     cfg = _cfg(a)
     for _ in range(a.count):
@@ -41,7 +59,7 @@ def cmd_shuffle(a: argparse.Namespace) -> None:
 def cmd_scenarios(_a: argparse.Namespace) -> None:
     for s in orch.list_specs():
         print(
-            f"{s.env_id}  seed={s.seed}  {s.family}  devices={len(s.topology.devices)}  "
+            f"{s.env_id}  {s.family}  devices={len(s.topology.devices)}  "
             f"difficulty={s.config.difficulty} completeness={s.config.evidence_completeness}"
         )
 
@@ -79,6 +97,8 @@ def cmd_batch(a: argparse.Namespace) -> None:
     envs = list(a.env or [])
     if a.all:
         envs += [s.env_id for s in orch.list_specs()]
+    if len(set(envs)) != len(envs):
+        sys.exit("duplicate scenario in batch")
     for _ in range(a.shuffle):
         envs.append(orch.shuffle(_cfg(a)).env_id)
     if not envs:
@@ -95,7 +115,7 @@ def cmd_batch(a: argparse.Namespace) -> None:
             ),
         )
     )
-    print(f"batch {s['batch_id']}: mean overall {s['mean_overall']}")
+    print(f"batch {s['batch_id']}: mean overall {s['mean_overall']} ({s['scored_runs']}/{len(envs)} scored)")
     _print(s["mean_scores"])
 
 
@@ -189,6 +209,21 @@ def main() -> None:
         p.add_argument("--label", help="version label used for comparisons")
         p.add_argument("--budget", type=int, default=600, help="time budget in seconds")
 
+    sp.add_parser("audit", help="check stored scenario replay, coverage and run integrity").set_defaults(fn=cmd_audit)
+    p = sp.add_parser("dataset", help="build a fresh snapshot diagnosis dataset under NETLAB_VAR/datasets")
+    p.add_argument("name")
+    p.add_argument("--train", type=int, default=8192)
+    p.add_argument("--validation", type=int, default=1024)
+    p.add_argument("--benchmark", type=int, default=2048)
+    p.set_defaults(fn=cmd_dataset)
+    p = sp.add_parser("verify-dataset", help="replay every row, check uniqueness, labels and splits")
+    p.add_argument("name")
+    p.set_defaults(fn=cmd_dataset)
+    p = sp.add_parser("score-dataset", help="score local JSONL predictions against a frozen evaluation split")
+    p.add_argument("name")
+    p.add_argument("predictions", type=Path)
+    p.add_argument("--split", choices=["validation", "benchmark"], default="benchmark")
+    p.set_defaults(fn=cmd_dataset)
     p = sp.add_parser("shuffle", help="generate fresh environment(s) from OS entropy")
     gen_opts(p)
     p.add_argument("--count", type=int, default=1)

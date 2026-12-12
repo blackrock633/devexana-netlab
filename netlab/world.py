@@ -15,6 +15,7 @@ import ipaddress
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 from netlab.schemas import AclRule, Device, Interface, Mutation, Route, Topology
@@ -23,10 +24,12 @@ Net = ipaddress.IPv4Network
 Addr = ipaddress.IPv4Address
 
 
+@lru_cache(maxsize=4096)
 def net(cidr: str) -> Net:
     return ipaddress.ip_network(cidr, strict=False)  # type: ignore[return-value]
 
 
+@lru_cache(maxsize=4096)
 def addr(cidr_or_ip: str) -> Addr:
     return ipaddress.ip_address(cidr_or_ip.split("/")[0])  # type: ignore[return-value]
 
@@ -53,7 +56,12 @@ class World:
     """Mutable network state guarded by a lock. All mutation goes through ``apply`` or the typed setters."""
 
     def __init__(self, topology: Topology):
-        self.topo = topology.model_copy(deep=True)
+        # Rebuild the typed tree in pydantic-core. This detaches all nested mutable state without
+        # walking every model's Python internals via deepcopy.
+        self.topo = Topology.model_validate(topology.model_dump(round_trip=True))
+        # Interface addresses are fixed over a world's lifetime. Mutations only change link/VLAN state,
+        # routing, ACLs, services and DNS. Keep references to the live interfaces.
+        self._owners = {addr(i.ip): (d, i) for d in self.devices.values() for i in d.interfaces.values() if i.ip}
         self.lock = threading.RLock()
         self.version = 0
         self._listeners: list[Callable[[str, dict[str, Any]], None]] = []
@@ -76,15 +84,13 @@ class World:
         return self.topo.devices[name]
 
     def owner_of(self, ip: str) -> tuple[Device, Interface] | None:
-        a = addr(ip)
-        for d in self.topo.devices.values():
-            for i in d.interfaces.values():
-                if i.ip and addr(i.ip) == a:
-                    return d, i
-        return None
+        return self._owners.get(addr(ip))
 
     def primary_ip(self, name: str) -> str | None:
-        d = self.topo.devices[name]
+        return self.device_ip(self.topo.devices[name])
+
+    @staticmethod
+    def device_ip(d: Device) -> str | None:
         for i in d.interfaces.values():
             if i.ip and i.role in ("host", "svi"):
                 return i.ip.split("/")[0]

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -34,6 +35,8 @@ import sys
 import tempfile
 import time
 import zipfile
+from collections import Counter
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -45,7 +48,7 @@ from netlab.isolation import wrap
 from netlab.runtime.events import load_events
 from netlab.runtime.lab import Lab, LabOptions
 from netlab.schemas import AgentReport, GenerationConfig, RunResult, ScenarioSpec
-from netlab.store import seal, unseal
+from netlab.store import atomic_write, seal, unseal
 from netlab.versions import component_versions
 
 AGENT_ENV = (
@@ -89,7 +92,15 @@ def _write_private(path: Path, text: str) -> None:
 
 def save_spec(spec: ScenarioSpec) -> Path:
     var = var_dir()
-    return seal(var, var / "scenarios" / f"{spec.env_id}.json.enc", spec.model_dump_json(indent=1))
+    path = var / "scenarios" / f"{spec.env_id}.json.enc"
+    if spec_digest(spec) != spec.spec_sha256:
+        raise ValueError("refusing to store a modified scenario")
+    try:
+        return seal(var, path, spec.model_dump_json(indent=1), replace=False)
+    except FileExistsError:
+        if load_spec(spec.env_id) == spec:
+            return path
+        raise
 
 
 def load_spec(env_id: str) -> ScenarioSpec:
@@ -116,39 +127,39 @@ def ledger() -> dict[str, int]:
     return json.loads(p.read_text()) if p.exists() else {}
 
 
+def _cells(spec: ScenarioSpec) -> Iterator[str]:
+    for fault in [f.type for f in spec.faults] or ["healthy"]:
+        for deg in [d.type for d in spec.evidence.degradations] or ["none"]:
+            yield f"{fault}|{deg}"
+
+
 def shuffle(config: GenerationConfig | None = None) -> ScenarioSpec:
     """Generate a fresh environment from OS entropy and save it. Balanced mode targets the least-covered cell."""
     cfg = config or GenerationConfig()
-    inputs: dict[str, Any] = {}
-    seed = None
-    if cfg.balanced:
-        from netlab.generate import fresh_seed
-
-        seed = fresh_seed()
-        inputs = choose_balanced_cell(cfg, ledger(), seed)
-    spec = generate(cfg, seed=seed, generation_inputs=inputs)
-    if seed is not None:
-        spec.seed_source = "os-entropy (secrets.randbits(64))"
-    save_spec(spec)
-    led = ledger()
-    fault = "healthy" if not spec.faults else spec.faults[0].type
-    degs = [d.type for d in spec.evidence.degradations] or ["none"]
-    for f in [fault] if not spec.faults else [f.type for f in spec.faults]:
-        for d in degs:
-            led[f"{f}|{d}"] = led.get(f"{f}|{d}", 0) + 1
-    (var_dir() / "coverage.json").write_text(json.dumps(led, indent=1, sort_keys=True))
-    return spec
+    var = var_dir()
+    # Serialize selection and ledger updates across API workers and CLI processes.
+    with (var / "coverage.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        led = ledger()
+        inputs = choose_balanced_cell(cfg, led) if cfg.balanced else {}
+        spec = generate(cfg, generation_inputs=inputs)
+        save_spec(spec)
+        for cell in _cells(spec):
+            led[cell] = led.get(cell, 0) + 1
+        atomic_write(var / "coverage.json", json.dumps(led, indent=1, sort_keys=True).encode())
+        return spec
 
 
 def replay_spec(spec: ScenarioSpec) -> dict[str, Any]:
     """Regenerate from (seed, config, inputs) and compare digests of spec and initial artifacts."""
     from netlab.artifacts import manifest, render_artifacts
 
-    again = generate(spec.config, seed=spec.seed, generation_inputs=spec.generation_inputs)
+    again = generate(
+        spec.config, seed=spec.seed, generation_inputs=spec.generation_inputs, version=spec.generator_version
+    )
     a1, a2 = manifest(render_artifacts(spec)[0]), manifest(render_artifacts(again)[0])
     return {
         "env_id": spec.env_id,
-        "seed": spec.seed,
         "generator_version": spec.generator_version,
         "saved_sha256": spec.spec_sha256,
         "replayed_sha256": again.spec_sha256,
@@ -159,6 +170,72 @@ def replay_spec(spec: ScenarioSpec) -> dict[str, Any]:
     }
 
 
+def audit_store() -> dict[str, Any]:
+    """Check saved scenarios and run bindings without emitting any answers or replay material."""
+    var = var_dir()
+    seen: set[int] = set()
+    digests: set[str] = set()
+    coverage: Counter[str] = Counter()
+    sources: Counter[str] = Counter()
+    statuses: Counter[str] = Counter()
+    errors: list[str] = []
+    old = 0
+    for path in sorted((var / "scenarios").glob("*.json.enc")):
+        try:
+            spec = ScenarioSpec.model_validate_json(unseal(var, path))
+            if path.name != f"{spec.env_id}.json.enc":
+                errors.append(f"{path.name}: scenario ID mismatch")
+            result = replay_spec(spec)
+            if not (result["spec_identical"] and result["artifacts_identical"]):
+                errors.append(f"{path.name}: replay mismatch")
+                continue
+            if spec.seed in seen:
+                errors.append(f"{path.name}: duplicate seed")
+            seen.add(spec.seed)
+            digests.add(spec.spec_sha256)
+            coverage.update(_cells(spec))
+            sources["recorded_draws" if "entropy" in spec.generation_inputs else "seed_only"] += 1
+        except Exception as exc:
+            errors.append(f"{path.name}: {type(exc).__name__}")
+    try:
+        if dict(coverage) != ledger():
+            errors.append("coverage.json differs from saved scenarios")
+    except (ValueError, OSError) as exc:
+        errors.append(f"coverage.json: {type(exc).__name__}")
+    for d in sorted((var / "runs").glob("run-*")):
+        if not has_result(d):
+            errors.append(f"{d.name}: unfinished or missing result")
+            continue
+        try:
+            run = load_result(d.name)
+            spec = run_spec(d.name)
+            if (d.name, spec.env_id, spec_digest(spec)) != (
+                run.run_id,
+                run.env_id,
+                run.spec_sha256,
+            ) or spec.spec_sha256 != run.spec_sha256:
+                errors.append(f"{d.name}: result does not match run scenario")
+                continue
+            if spec.spec_sha256 not in digests:
+                replay = replay_spec(spec)
+                if not (replay["spec_identical"] and replay["artifacts_identical"]):
+                    errors.append(f"{d.name}: run replay mismatch")
+                    continue
+                digests.add(spec.spec_sha256)
+            statuses[run.status] += 1
+            old += run.measurements.get("evaluator_version") != EVALUATOR_VERSION
+        except Exception as exc:
+            errors.append(f"{d.name}: {type(exc).__name__}")
+    return {
+        "integrity_ok": not errors,
+        "scenarios_replayed": sources.total(),
+        "replay_inputs": dict(sources),
+        "run_statuses": dict(statuses),
+        "other_or_missing_evaluator_version": old,
+        "errors": errors,
+    }
+
+
 def public_summary(spec: ScenarioSpec) -> dict[str, Any]:
     """What the UI shows before a run: no faults, no degradations (they are revealed after the run)."""
     from netlab.generate import resource_estimate
@@ -166,7 +243,6 @@ def public_summary(spec: ScenarioSpec) -> dict[str, Any]:
     t = spec.topology
     return {
         "env_id": spec.env_id,
-        "seed": str(spec.seed),
         "family": spec.family,
         "domain": t.domain,
         "sites": [s.code for s in t.sites],
@@ -250,6 +326,10 @@ async def run_scenario(
     Cleanup is guaranteed across spawn failures, callback errors, cancellation, timeouts and evaluation errors:
     the agent's process group is killed and reaped, the log is closed, pid/temp state is removed and a started
     (or partially started) lab is stopped. An exception before a result exists persists an 'aborted' result."""
+    if mode not in ("read_only", "remediation") or time_budget_s <= 0:
+        raise ValueError("expected read_only or remediation mode and a positive time budget")
+    if spec_digest(spec) != spec.spec_sha256:
+        raise ValueError("scenario digest mismatch")
     run_id = f"run-{datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
     var = var_dir()
     run_dir = var / "runs" / run_id
@@ -303,6 +383,11 @@ async def run_scenario(
         ]
         cmd, isolation = wrap(cmd, [var], work, allow_unisolated)
         env = {k: v for k, v in os.environ.items() if k in AGENT_ENV}
+        if client in CLIENTS:
+            # A moved editable install can otherwise fail to import Netlab from the isolated working directory.
+            env["PYTHONPATH"] = os.pathsep.join(
+                filter(None, (str(Path(__file__).resolve().parent.parent), env.get("PYTHONPATH")))
+            )
         lab.events.add("control", "agent_started", detail={"client": client, "mode": mode, "isolation": isolation})
         t0 = time.monotonic()
         status = "completed"
@@ -503,6 +588,8 @@ def export_run(run_id: str) -> bytes:
 async def run_batch(
     env_ids: list[str], client: str, mode: str, label: str | None = None, time_budget_s: int = 600, progress: Any = None
 ) -> dict[str, Any]:
+    if len(set(env_ids)) != len(env_ids):
+        raise ValueError("duplicate scenarios would give a batch uneven weights")
     batch_id = f"batch-{datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
     rows = []
     for k, e in enumerate(env_ids):
@@ -528,6 +615,8 @@ async def run_batch(
         "runs": rows,
         "mean_overall": _mean([x["overall"] for x in rows if x["benchmark_eligible"]]),
         "eligible_runs": sum(1 for x in rows if x["benchmark_eligible"]),
+        "scored_runs": sum(1 for x in rows if x["benchmark_eligible"] and x["overall"] is not None),
+        "evaluator_version": EVALUATOR_VERSION,
         "mean_scores": {
             k: _mean([x["scores"].get(k) for x in rows if x["benchmark_eligible"]])
             for k in (rows[0]["scores"] if rows else {})
@@ -543,8 +632,9 @@ def _mean(xs: list[Any]) -> float | None:
 
 
 def compare(label_a: str, label_b: str, mode: str | None = None) -> dict[str, Any]:
-    """Compare two agent versions/labels on the scenarios both have run (paired by env_id + spec hash)."""
-    by: dict[str, dict[tuple[str, str], RunResult]] = {label_a: {}, label_b: {}}
+    """Pair first eligible attempts by scenario, digest, mode and budget. Exclude unscored pairs together."""
+    by: dict[str, dict[tuple[str, str, str, float], RunResult]] = {label_a: {}, label_b: {}}
+    repeats = 0
     skipped_other_evaluator = 0
     skipped_ineligible = 0
     for d in (var_dir() / "runs").iterdir():
@@ -561,23 +651,39 @@ def compare(label_a: str, label_b: str, mode: str | None = None) -> dict[str, An
             continue
         lab = r.agent.get("label") or f"{r.agent.get('name')}@{r.agent.get('version')}"
         if lab in by:
-            by[lab][(r.env_id, r.spec_sha256)] = r
-    common = sorted(set(by[label_a]) & set(by[label_b]))
-    rows = [
-        {
-            "env_id": e,
-            "a": by[label_a][(e, h)].overall,
-            "b": by[label_b][(e, h)].overall,
-            "delta": None
-            if by[label_a][(e, h)].overall is None or by[label_b][(e, h)].overall is None
-            else round(by[label_b][(e, h)].overall - by[label_a][(e, h)].overall, 4),
-        }
-        for e, h in common
-    ]  # type: ignore[operator]
+            key = (r.env_id, r.spec_sha256, r.mode, r.measurements.get("budget_seconds", -1))
+            old = by[lab].get(key)
+            if old is not None:
+                repeats += 1
+                if (old.started_at, old.run_id) <= (r.started_at, r.run_id):
+                    continue
+            by[lab][key] = r
+    common = sorted(by[label_a].keys() & by[label_b].keys())
+    rows = []
+    for key in common:
+        a, b = by[label_a][key], by[label_b][key]
+        if a.overall is None or b.overall is None:
+            continue
+        rows.append(
+            {
+                "env_id": key[0],
+                "mode": key[2],
+                "budget_seconds": key[3],
+                "run_a": a.run_id,
+                "run_b": b.run_id,
+                "a": a.overall,
+                "b": b.overall,
+                "delta": round(b.overall - a.overall, 4),
+            }
+        )
     return {
         "a": label_a,
         "b": label_b,
         "paired_scenarios": len(rows),
+        "skipped_unscored_pairs": len(common) - len(rows),
+        "skipped_repeat_runs": repeats,
+        "unmatched_a": len(by[label_a]) - len(common),
+        "unmatched_b": len(by[label_b]) - len(common),
         "evaluator_version": EVALUATOR_VERSION,
         "skipped_results_from_other_evaluator_versions": skipped_other_evaluator,
         "skipped_ineligible_results": skipped_ineligible,

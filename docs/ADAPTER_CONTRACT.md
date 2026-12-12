@@ -133,8 +133,13 @@ response**: correct protocol, a 2xx status and the expected service identity. A 
 garbage, truncated headers or another service's banner is transport-up but application-unhealthy, and both are
 recorded (`transport_ok`, `application_ok`).
 
-Scores are tagged with `evaluator_version` (currently `netlab-eval-1.4.0`; history in `EVALUATOR_CHANGELOG`). Any change that can alter a score for identical inputs must bump it: `tests/test_evaluator_version.py` pins golden scores per version and fails otherwise. Results recorded under 1.1.0 while the second round of scoring changes was being made are ambiguous, so discard or re-run them. Results from 1.2.0 credited unaffected-route transit and pre-repair/empty check reads as verification; they keep their 1.2.0 label, never pair with later results, and must be re-run to compare. Results from 1.3.0 credited a broader repair route used for an unrelated destination, and any traffic entering an ACL's bound interface, as verification; likewise keep their 1.3.0 label and re-run them under 1.4.0 before comparing. Every result also carries
+Scores are tagged with `evaluator_version` (currently `netlab-eval-1.5.0`; history in `EVALUATOR_CHANGELOG`). Any change that can alter a score for identical inputs must bump it: `tests/test_evaluator_version.py` pins golden scores per version and fails otherwise. Results recorded under 1.1.0 while the second round of scoring changes was being made are ambiguous, so discard or re-run them. Results from 1.2.0 credited unaffected-route transit and pre-repair/empty check reads as verification; they keep their 1.2.0 label, never pair with later results, and must be re-run to compare. Results from 1.3.0 credited a broader repair route used for an unrelated destination, and any traffic entering an ACL's bound interface, as verification; re-run those with the current version. Through 1.4.0 a client that failed before making any observations could score 0.10 for no regression. Version 1.5.0 gives failures and timeouts zero across all components. Every result also carries
 `benchmark_eligible` and `ineligible_reasons`. A run is ineligible when the agent was not sandboxed, or when the
 Devexana client used a shared appliance (earlier runs' data was retrievable). Failed and timed-out runs stay
 eligible with their zero score, so regressions remain visible. `netlab compare` and batch means use only eligible
 results from the current evaluator version, and report how many they skipped.
+
+
+Comparisons pair the first eligible attempt per label, environment ID, spec hash, mode and time budget.
+When either attempt is unscored, both leave the paired means. The result reports repeat attempts, unmatched
+cases and unscored pairs. Batch summaries report the number scored so missing investigations stay visible.

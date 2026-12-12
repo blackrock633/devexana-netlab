@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 from netlab.schemas import Degradation, ScenarioSpec
+from netlab.versions import LEGACY_GENERATOR
 from netlab.world import World
 
 
@@ -134,14 +135,13 @@ def history(spec: ScenarioSpec) -> list[LogEvent]:
     rng = random.Random(spec.seed ^ 0x4C06)
     t0 = -spec.timeline.history_window_s
     topo = spec.topology
-    w0 = World(topo)
     ops = next(n for n, d in topo.devices.items() if d.kind == "ops")
-    ops_ip = w0.primary_ip(ops) or ""
+    ops_ip = World.device_ip(topo.devices[ops]) or ""
     evs: list[LogEvent] = []
     infra = [n for n, d in sorted(topo.devices.items()) if d.kind in ("edge", "switch", "server", "probe")]
     for n in infra:
         d = topo.devices[n]
-        log_host = w0.primary_ip(spec.evidence.collector_of.get(n, ops)) or ""
+        log_host = World.device_ip(topo.devices[spec.evidence.collector_of.get(n, ops)]) or ""
         t = t0 + rng.uniform(60, 1800)
         while t < 0:
             pool = _IOS_NOISE if d.os == "ios" else _LINUX_NOISE
@@ -162,9 +162,15 @@ def history(spec: ScenarioSpec) -> list[LogEvent]:
     nms = nms_name(spec)
     if mon:
         t = t0 + 30.0
+        # The path can change only at a fault onset. Collector outages still vary by timestamp.
+        previous = -1
         while t < 0:
-            w = world_at(spec, t)
-            ok = w.path(mon, w.primary_ip(nms) or "", "tcp", 8443).ok and not collector_down(spec, mon, t)
+            active = sum(t >= -f.onset_offset_s for f in spec.faults)
+            if active != previous:
+                w = world_at(spec, t)
+                reachable = w.path(mon, w.primary_ip(nms) or "", "tcp", 8443).ok
+                previous = active
+            ok = reachable and not collector_down(spec, mon, t)
             sym = tuple(f.id for f in spec.faults if t >= -f.onset_offset_s) if not ok else ()
             if collector_down(spec, mon, t):
                 msg = None
@@ -271,7 +277,7 @@ def history(spec: ScenarioSpec) -> list[LogEvent]:
             )
             evs.append(LogEvent(tt, ds.target, msg))
     evs.sort(key=lambda e: (e.t, e.device, e.msg))
-    return [e for e in evs if e.t >= t0]
+    return [e for e in evs if e.t >= t0 and (e.t < 0 or spec.generator_version == LEGACY_GENERATOR)]
 
 
 def central_history(spec: ScenarioSpec, evs: list[LogEvent] | None = None) -> list[tuple[str, LogEvent]]:
